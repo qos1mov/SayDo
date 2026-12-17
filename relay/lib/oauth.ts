@@ -377,18 +377,56 @@ export async function handleAuthorizeApprove(req: Req, res: Res): Promise<void> 
   json(res, 200, { ok: true, redirect_to: target.toString() });
 }
 
-function parseTokenBody(req: Req): Record<string, string> {
+async function parseTokenBody(req: Req): Promise<Record<string, string>> {
   const b = bodyObject(req);
   if (Object.keys(b).length > 0) {
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(b)) out[k] = String(v ?? '');
     return out;
   }
-  if (typeof req.body === 'string' && req.body.includes('=')) {
-    const params = new URLSearchParams(req.body);
-    return Object.fromEntries(params.entries());
+  let text = '';
+  if (typeof req.body === 'string') {
+    text = req.body;
+  } else if (Buffer.isBuffer(req.body)) {
+    text = req.body.toString('utf8');
+  } else if (req.body === undefined || req.body === null) {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    text = Buffer.concat(chunks).toString('utf8');
+  }
+  if (!text.trim()) return {};
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('application/x-www-form-urlencoded')) {
+    return Object.fromEntries(new URLSearchParams(text).entries());
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed)) out[k] = String(v ?? '');
+      return out;
+    }
+  } catch {}
+  if (text.includes('=')) {
+    return Object.fromEntries(new URLSearchParams(text).entries());
   }
   return {};
+}
+
+function parseBasicAuth(req: Req): { clientId: string; clientSecret: string } {
+  const auth = String(req.headers['authorization'] || '');
+  if (!auth.toLowerCase().startsWith('basic ')) return { clientId: '', clientSecret: '' };
+  try {
+    const decoded = Buffer.from(auth.slice(6).trim(), 'base64').toString('utf8');
+    const idx = decoded.indexOf(':');
+    if (idx === -1) return { clientId: decodeURIComponent(decoded), clientSecret: '' };
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, idx)),
+      clientSecret: decodeURIComponent(decoded.slice(idx + 1)),
+    };
+  } catch {
+    return { clientId: '', clientSecret: '' };
+  }
 }
 
 export async function handleToken(req: Req, res: Res): Promise<void> {
@@ -399,14 +437,15 @@ export async function handleToken(req: Req, res: Res): Promise<void> {
     return json(res, 429, { error: 'too_many_requests' });
   }
 
-  const params = parseTokenBody(req);
+  const params = await parseTokenBody(req);
   const grantType = params.grant_type || '';
   const r = await redis();
 
   if (grantType === 'authorization_code') {
     const code = params.code || '';
     const redirectUri = params.redirect_uri || '';
-    const clientId = params.client_id || '';
+    const basic = parseBasicAuth(req);
+    const clientId = basic.clientId || params.client_id || '';
     const codeVerifier = params.code_verifier || '';
 
     if (!code || !redirectUri || !clientId || !codeVerifier) {
@@ -442,7 +481,7 @@ export async function handleToken(req: Req, res: Res): Promise<void> {
     if (clientRaw) {
       const client = JSON.parse(clientRaw) as { token_endpoint_auth_method?: string; client_secret_hash?: string };
       if (client.token_endpoint_auth_method === 'client_secret_post') {
-        const cs = params.client_secret || '';
+        const cs = basic.clientSecret || params.client_secret || '';
         if (!cs || !client.client_secret_hash || !safeEqualHex(client.client_secret_hash, sha256(cs))) {
           await recordFailure(ip);
           return json(res, 401, { error: 'invalid_client' });
@@ -506,7 +545,7 @@ export async function handleToken(req: Req, res: Res): Promise<void> {
 
 export async function handleRevoke(req: Req, res: Res): Promise<void> {
   if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' });
-  const params = parseTokenBody(req);
+  const params = await parseTokenBody(req);
   const token = params.token || '';
   if (token) {
     const h = sha256(token);
