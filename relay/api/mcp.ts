@@ -1,12 +1,13 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { bearer, json, queryParam, sha256, type Req, type Res } from '../lib/http.js';
+import { json, type Req, type Res } from '../lib/http.js';
 import { keys, redis } from '../lib/store.js';
 import { TOOLS } from '../lib/tools.js';
 import { callDevice } from '../lib/call.js';
 import { allow, AUTH_FAIL_LIMIT, blocked, clientIp, recordFailure } from '../lib/ratelimit.js';
+import { sendUnauthorized, verifyOAuthAccessToken } from '../lib/oauth.js';
 
-/** Requests per minute for one client token. */
+/** Requests per minute for one OAuth access token. */
 const MCP_PER_TOKEN_MIN = 120;
 /** Browser origins allowed to call the endpoint (comma separated). Requests without Origin (all MCP clients that are not web pages) are always fine. */
 const ALLOWED_ORIGINS = (process.env.MCP_ALLOWED_ORIGINS || '').split(',').map((o) => o.trim()).filter(Boolean);
@@ -14,51 +15,39 @@ const ALLOWED_ORIGINS = (process.env.MCP_ALLOWED_ORIGINS || '').split(',').map((
 /**
  * MCP endpoint (Streamable HTTP, stateless).
  *
- * Auth: the per-device client token, either
- *   - header  Authorization: Bearer <token>        (Claude Code, Cursor, …)
- *   - URL     /mcp/<token>                         (clients that only take a URL)
- * The token selects which phone this MCP server controls.
+ * Auth: 100% OAuth 2.1 + PKCE Bearer access token (`sdo_at_...`).
+ * Legacy URL tokens (`/mcp/<token>`) and raw device pairing tokens are rejected.
  */
 export default async function handler(req: Req, res: Res): Promise<void> {
-  // Web pages must not drive the phone: refuse browser requests from origins that are not listed.
   const origin = req.headers['origin'];
   if (typeof origin === 'string' && !ALLOWED_ORIGINS.includes(origin)) {
     return json(res, 403, { error: 'forbidden_origin' });
   }
 
-  // Token guessing: after too many wrong tokens from one address, stop answering it for a while.
   const ip = clientIp(req);
   if (await blocked('authfail', ip, AUTH_FAIL_LIMIT)) {
     res.setHeader('retry-after', '600');
     return json(res, 429, { error: 'too_many_requests' });
   }
 
-  const token = bearer(req) ?? queryParam(req, 'token');
-  if (!token || token.length < 32 || token.length > 200) {
+  const auth = await verifyOAuthAccessToken(req);
+  if (!auth) {
     await recordFailure(ip);
-    res.setHeader('www-authenticate', 'Bearer');
-    return json(res, 401, { error: 'unauthorized' });
+    return sendUnauthorized(res, req, 'invalid_token', 'Valid OAuth 2.1 access token required');
   }
-  const tokenHash = sha256(token);
-  const r = await redis();
-  const deviceId = await r.get(keys.token(tokenHash));
-  if (!deviceId) {
-    await recordFailure(ip);
-    res.setHeader('www-authenticate', 'Bearer');
-    return json(res, 401, { error: 'unauthorized' });
-  }
-  if (!(await allow('mcp', tokenHash, MCP_PER_TOKEN_MIN, 60))) {
+
+  if (!(await allow('mcp', auth.tokenHash, MCP_PER_TOKEN_MIN, 60))) {
     res.setHeader('retry-after', '60');
     return json(res, 429, { error: 'too_many_requests' });
   }
 
   if (req.method !== 'POST') {
-    // Stateless server: no standalone SSE stream and no sessions to delete.
     res.setHeader('allow', 'POST');
     return json(res, 405, { jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed' }, id: null });
   }
 
-  const name = (await r.hGet(keys.device(deviceId), 'name')) || 'Phone';
+  const r = await redis();
+  const name = (await r.hGet(keys.device(auth.deviceId), 'name')) || 'Phone';
   const server = new McpServer(
     { name: 'saydo', version: '1.0.0' },
     {
@@ -81,7 +70,7 @@ export default async function handler(req: Req, res: Res): Promise<void> {
         inputSchema: t.input,
         annotations: { readOnlyHint: t.readOnly === true, openWorldHint: false },
       },
-      async (args: Record<string, unknown>) => callDevice(deviceId, t.name, args ?? {}, t.timeoutSec),
+      async (args: Record<string, unknown>) => callDevice(auth.deviceId, t.name, args ?? {}, t.timeoutSec),
     );
   }
 

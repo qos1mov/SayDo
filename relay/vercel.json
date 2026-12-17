@@ -5,7 +5,14 @@
     "api/device/poll.ts": { "maxDuration": 60 }
   },
   "rewrites": [
-    { "source": "/mcp/:token", "destination": "/api/mcp?token=:token" },
+    { "source": "/.well-known/oauth-protected-resource", "destination": "/api/oauth?action=protected-resource" },
+    { "source": "/.well-known/oauth-authorization-server", "destination": "/api/oauth?action=authorization-server" },
+    { "source": "/api/oauth/register", "destination": "/api/oauth?action=register" },
+    { "source": "/oauth/authorize", "destination": "/api/oauth?action=authorize" },
+    { "source": "/api/oauth/authorize-approve", "destination": "/api/oauth?action=authorize-approve" },
+    { "source": "/api/oauth/token", "destination": "/api/oauth?action=token" },
+    { "source": "/api/oauth/revoke", "destination": "/api/oauth?action=revoke" },
+    { "source": "/mcp", "destination": "/api/mcp" },
     { "source": "/", "destination": "/api/health" }
   ]
 }
