@@ -115,8 +115,8 @@ final class McpConfig {
     void markRegistered() { p.edit().putString(K_REGISTERED, registrationKey()).apply(); }
     void clearRegistered() { p.edit().remove(K_REGISTERED).apply(); }
 
-    /** URL form (token in the path) for clients that only accept a URL. */
-    String mcpUrlWithToken() { return relay() + "/mcp/" + clientToken(); }
+    /** Public OAuth 2.1 MCP endpoint URL (no token in URL). */
+    String mcpUrlWithToken() { return mcpEndpoint(); }
 
     /** Endpoint for clients that support an Authorization header. */
     String mcpEndpoint() { return relay() + "/api/mcp"; }

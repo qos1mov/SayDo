@@ -48,6 +48,54 @@ export function sendUnauthorized(res: Res, req: IncomingMessage, error = 'invali
   json(res, 401, { error, error_description: description || 'OAuth 2.1 Bearer token required' });
 }
 
+function matchesRedirectUri(registeredUri: string, requestedUri: string): boolean {
+  if (!registeredUri || !requestedUri) return false;
+  if (registeredUri === requestedUri) return true;
+  try {
+    const a = new URL(registeredUri);
+    const b = new URL(requestedUri);
+    const isLoopback = (h: string) => h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
+    if (a.protocol === 'http:' && b.protocol === 'http:' && isLoopback(a.hostname) && isLoopback(b.hostname)) {
+      return a.pathname === b.pathname && a.search === b.search;
+    }
+  } catch {}
+  return false;
+}
+
+async function resolveOAuthClient(
+  r: Awaited<ReturnType<typeof redis>>,
+  clientId: string,
+  redirectUri = '',
+): Promise<{ client_name: string; redirect_uris: string[]; token_endpoint_auth_method?: string; client_secret_hash?: string } | null> {
+  if (!clientId) return null;
+  const clientRaw = await r.get(oauthKeys.client(clientId));
+  if (clientRaw) {
+    const client = JSON.parse(clientRaw) as {
+      client_name: string;
+      redirect_uris: string[];
+      token_endpoint_auth_method?: string;
+      client_secret_hash?: string;
+    };
+    if (redirectUri && (!Array.isArray(client.redirect_uris) || !client.redirect_uris.some((u) => matchesRedirectUri(u, redirectUri)))) {
+      return null;
+    }
+    return client;
+  }
+  if (clientId.startsWith('sdo_cid_')) return null;
+  if (redirectUri && !isValidRedirectUri(redirectUri)) return null;
+  let clientName = 'MCP Client';
+  if (/^https:\/\//i.test(clientId)) {
+    try { clientName = new URL(clientId).hostname || clientName; } catch {}
+  } else {
+    clientName = clientId.slice(0, 80);
+  }
+  return {
+    client_name: clientName,
+    redirect_uris: redirectUri ? [redirectUri] : [],
+    token_endpoint_auth_method: 'none',
+  };
+}
+
 function isValidRedirectUri(uri: string): boolean {
   try {
     const u = new URL(uri);
@@ -182,18 +230,11 @@ export async function handleAuthorizeGet(req: Req, res: Res): Promise<void> {
     return;
   }
   const r = await redis();
-  const clientRaw = clientId ? await r.get(oauthKeys.client(clientId)) : null;
-  if (!clientRaw) {
+  const client = await resolveOAuthClient(r, clientId, redirectUri);
+  if (!client) {
     res.statusCode = 400;
     res.setHeader('content-type', 'text/plain; charset=utf-8');
-    res.end('Unknown client_id');
-    return;
-  }
-  const client = JSON.parse(clientRaw) as { client_name: string; redirect_uris: string[] };
-  if (!client.redirect_uris.includes(redirectUri)) {
-    res.statusCode = 400;
-    res.setHeader('content-type', 'text/plain; charset=utf-8');
-    res.end('Invalid redirect_uri');
+    res.end('Invalid client_id or redirect_uri');
     return;
   }
 
@@ -291,12 +332,8 @@ export async function handleAuthorizeApprove(req: Req, res: Res): Promise<void> 
   }
 
   const r = await redis();
-  const clientRaw = await r.get(oauthKeys.client(clientId));
-  if (!clientRaw) return json(res, 400, { error: 'invalid_client' });
-  const client = JSON.parse(clientRaw) as { redirect_uris: string[] };
-  if (!client.redirect_uris.includes(redirectUri)) {
-    return json(res, 400, { error: 'invalid_redirect_uri' });
-  }
+  const client = await resolveOAuthClient(r, clientId, redirectUri);
+  if (!client) return json(res, 400, { error: 'invalid_client', error_description: 'Invalid client_id or redirect_uri' });
 
   let resolvedDeviceId: string | null = null;
   const deviceId = String(b.deviceId ?? '');
@@ -391,7 +428,7 @@ export async function handleToken(req: Req, res: Res): Promise<void> {
       scope: string;
     };
 
-    if (record.clientId !== clientId || record.redirectUri !== redirectUri) {
+    if (record.clientId !== clientId || !matchesRedirectUri(record.redirectUri, redirectUri)) {
       await recordFailure(ip);
       return json(res, 400, { error: 'invalid_grant', error_description: 'Client or redirect_uri mismatch' });
     }
