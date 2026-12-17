@@ -23,6 +23,16 @@ export default async function handler(req: Req, res: Res): Promise<void> {
   if (typeof origin === 'string' && !ALLOWED_ORIGINS.includes(origin)) {
     return json(res, 403, { error: 'forbidden_origin' });
   }
+  res.setHeader('access-control-allow-origin', '*');
+  res.setHeader('access-control-allow-methods', 'POST, OPTIONS');
+  res.setHeader('access-control-allow-headers', 'Content-Type, Authorization, MCP-Protocol-Version, Mcp-Session-Id');
+  res.setHeader('access-control-expose-headers', 'MCP-Protocol-Version, Mcp-Session-Id, WWW-Authenticate');
+
+  if (req.method === 'OPTIONS') {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
 
   const ip = clientIp(req);
   if (await blocked('authfail', ip, AUTH_FAIL_LIMIT)) {

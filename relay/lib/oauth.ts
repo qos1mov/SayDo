@@ -156,7 +156,7 @@ export function handleAuthorizationServerMetadata(req: Req, res: Res): void {
     response_types_supported: ['code'],
     response_modes_supported: ['query'],
     grant_types_supported: ['authorization_code', 'refresh_token'],
-    token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+    token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
     code_challenge_methods_supported: ['S256'],
     client_id_metadata_document_supported: false,
   });
@@ -177,9 +177,9 @@ export async function handleRegister(req: Req, res: Res): Promise<void> {
   let fallbackHost = '';
   try { fallbackHost = new URL(redirectUris[0]).hostname; } catch {}
   const clientName = (rawName || (fallbackHost ? `MCP Client (${fallbackHost})` : 'MCP Client')).slice(0, 120);
-  const tokenEndpointAuthMethod = b.token_endpoint_auth_method === 'client_secret_post' ? 'client_secret_post' : 'none';
+  const tokenEndpointAuthMethod = (b.token_endpoint_auth_method === 'client_secret_post' || b.token_endpoint_auth_method === 'client_secret_basic') ? b.token_endpoint_auth_method : 'none';
   const clientId = `sdo_cid_${randomBytes(16).toString('hex')}`;
-  const clientSecret = tokenEndpointAuthMethod === 'client_secret_post' ? `sdo_cs_${randomBytes(24).toString('hex')}` : undefined;
+  const clientSecret = tokenEndpointAuthMethod !== 'none' ? `sdo_cs_${randomBytes(24).toString('hex')}` : undefined;
 
   const r = await redis();
   await r.set(
@@ -413,16 +413,24 @@ async function parseTokenBody(req: Req): Promise<Record<string, string>> {
   return {};
 }
 
+function safeDecodeBasicComp(s: string): string {
+  try {
+    return decodeURIComponent(String(s).replace(/\+/g, ' '));
+  } catch {
+    return String(s);
+  }
+}
+
 function parseBasicAuth(req: Req): { clientId: string; clientSecret: string } {
   const auth = String(req.headers['authorization'] || '');
   if (!auth.toLowerCase().startsWith('basic ')) return { clientId: '', clientSecret: '' };
   try {
     const decoded = Buffer.from(auth.slice(6).trim(), 'base64').toString('utf8');
     const idx = decoded.indexOf(':');
-    if (idx === -1) return { clientId: decodeURIComponent(decoded), clientSecret: '' };
+    if (idx === -1) return { clientId: safeDecodeBasicComp(decoded), clientSecret: '' };
     return {
-      clientId: decodeURIComponent(decoded.slice(0, idx)),
-      clientSecret: decodeURIComponent(decoded.slice(idx + 1)),
+      clientId: safeDecodeBasicComp(decoded.slice(0, idx)),
+      clientSecret: safeDecodeBasicComp(decoded.slice(idx + 1)),
     };
   } catch {
     return { clientId: '', clientSecret: '' };
@@ -480,7 +488,7 @@ export async function handleToken(req: Req, res: Res): Promise<void> {
     const clientRaw = await r.get(oauthKeys.client(clientId));
     if (clientRaw) {
       const client = JSON.parse(clientRaw) as { token_endpoint_auth_method?: string; client_secret_hash?: string };
-      if (client.token_endpoint_auth_method === 'client_secret_post') {
+      if (client.token_endpoint_auth_method === 'client_secret_post' || client.token_endpoint_auth_method === 'client_secret_basic') {
         const cs = basic.clientSecret || params.client_secret || '';
         if (!cs || !client.client_secret_hash || !safeEqualHex(client.client_secret_hash, sha256(cs))) {
           await recordFailure(ip);
@@ -508,7 +516,8 @@ export async function handleToken(req: Req, res: Res): Promise<void> {
 
   if (grantType === 'refresh_token') {
     const refreshToken = params.refresh_token || '';
-    const clientId = params.client_id || '';
+    const basic = parseBasicAuth(req);
+    const clientId = basic.clientId || params.client_id || '';
     if (!refreshToken) {
       return json(res, 400, { error: 'invalid_request', error_description: 'Missing refresh_token' });
     }
